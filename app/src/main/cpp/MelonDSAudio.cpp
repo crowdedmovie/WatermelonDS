@@ -1,5 +1,6 @@
 #include "MelonDSAudio.h"
 #include "AudioOutputCapture.h"
+#include "AudioOutputReconcilePolicy.h"
 #include "MicInputOboeCallback.h"
 #include "mic_blow.h"
 #include "OboeCallback.h"
@@ -21,6 +22,7 @@ struct AudioOutputBundle
     std::shared_ptr<OboeCallback> outputCallback;
     std::uint64_t generation = 0;
     bool ready = false;
+    bool needsRecovery = false;
     std::mutex operationMutex;
 };
 
@@ -32,10 +34,12 @@ std::shared_ptr<MelonDSAndroid::AudioOutputCapture> audioOutputCapture =
 std::mutex audioOutputCaptureLifecycleMutex;
 std::uint64_t audioOutputGeneration = 0;
 std::uint64_t audioOutputRunEpoch = 0;
+std::uint64_t audioOutputIntentEpoch = 0;
 bool audioOutputShuttingDown = true;
 bool audioOutputConfigured = false;
 bool audioOutputDesiredRunning = false;
 bool audioOutputProducerStarted = false;
+bool audioOutputCreationInFlight = false;
 int audioOutputLatency = 1;
 int audioOutputVolume = 256;
 std::mutex audioSettingsUpdateMutex;
@@ -60,7 +64,77 @@ namespace MelonDSAndroid
     // AUDIO OUTPUT
 
     bool areRendererDebugToolsEnabled();
-    void resetAudioOutputStream(oboe::AudioStream* failedStream, std::uint64_t failedGeneration);
+    void onAudioOutputStreamError(
+        oboe::AudioStream* failedStream,
+        std::uint64_t failedGeneration,
+        oboe::Result result
+    );
+
+    enum class BundlePublishResult
+    {
+        Published,
+        BuildFailed,
+        Superseded,
+    };
+
+    BundlePublishResult createAndPublishAudioOutputBundle(
+        std::uint64_t generation,
+        int requestedAudioLatency,
+        int requestedVolume
+    );
+
+    AudioStreamHealthState toAudioStreamHealthState(oboe::StreamState state) noexcept
+    {
+        switch (state) {
+            case oboe::StreamState::Open:
+                return AudioStreamHealthState::Open;
+            case oboe::StreamState::Starting:
+                return AudioStreamHealthState::Starting;
+            case oboe::StreamState::Started:
+                return AudioStreamHealthState::Started;
+            case oboe::StreamState::Pausing:
+                return AudioStreamHealthState::Pausing;
+            case oboe::StreamState::Paused:
+                return AudioStreamHealthState::Paused;
+            case oboe::StreamState::Flushing:
+                return AudioStreamHealthState::Flushing;
+            case oboe::StreamState::Flushed:
+                return AudioStreamHealthState::Flushed;
+            case oboe::StreamState::Stopping:
+                return AudioStreamHealthState::Stopping;
+            case oboe::StreamState::Stopped:
+                return AudioStreamHealthState::Stopped;
+            case oboe::StreamState::Closing:
+                return AudioStreamHealthState::Closing;
+            case oboe::StreamState::Closed:
+                return AudioStreamHealthState::Closed;
+            case oboe::StreamState::Disconnected:
+                return AudioStreamHealthState::Disconnected;
+            default:
+                return AudioStreamHealthState::Other;
+        }
+    }
+
+    AudioStreamControlResult toAudioStreamControlResult(oboe::Result result) noexcept
+    {
+        switch (result) {
+            case oboe::Result::OK:
+                return AudioStreamControlResult::Ok;
+            case oboe::Result::ErrorInvalidState:
+                return AudioStreamControlResult::ErrorInvalidState;
+            case oboe::Result::ErrorDisconnected:
+                return AudioStreamControlResult::ErrorDisconnected;
+            case oboe::Result::ErrorClosed:
+                return AudioStreamControlResult::ErrorClosed;
+            default:
+                return AudioStreamControlResult::OtherError;
+        }
+    }
+
+    std::uint64_t getBundleCallbackCount(const std::shared_ptr<AudioOutputBundle>& bundle) noexcept
+    {
+        return (bundle && bundle->outputCallback) ? bundle->outputCallback->getCallbackCount() : 0;
+    }
 
     int getAudioBufferSizeInFrames(int audioLatency)
     {
@@ -113,7 +187,7 @@ namespace MelonDSAndroid
 
         candidate->outputCallback = std::make_shared<OboeCallback>(
             requestedVolume,
-            resetAudioOutputStream,
+            onAudioOutputStreamError,
             generation,
             audioOutputCapture
         );
@@ -143,7 +217,11 @@ namespace MelonDSAndroid
 
         oboe::Result result = streamBuilder.openStream(candidate->stream);
         if (result != oboe::Result::OK || !candidate->stream) {
-            Log(Error, "Failed to init audio stream");
+            Log(Error, "Failed to init audio stream: gen=%llu latency=%d result=%s (%d)",
+                static_cast<unsigned long long>(generation),
+                requestedAudioLatency,
+                oboe::convertToText(result),
+                static_cast<int>(result));
             return nullptr;
         }
 
@@ -185,73 +263,23 @@ namespace MelonDSAndroid
         return candidate;
     }
 
-    bool reconcileAudioOutputRunStateOnce()
+    struct WorkerReconcileState
     {
-        std::shared_ptr<AudioOutputBundle> target;
-        bool shouldRun;
-        std::uint64_t runEpoch;
+        std::uint64_t lastIntentEpoch = 0;
+        int consecutiveInvalidStateRetries = 0;
+        AudioOutputRecoveryBackoff recoveryBackoff;
+        std::chrono::steady_clock::time_point nextRecoveryAllowedAt{};
+        bool loggedRecoveryExhausted = false;
+
+        void resetRecovery() noexcept
         {
-            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
-            if (!audioOutputBundle ||
-                !audioOutputBundle->ready ||
-                audioOutputShuttingDown ||
-                !audioOutputConfigured ||
-                !audioOutputProducerStarted)
-            {
-                return false;
-            }
-            target = audioOutputBundle;
-            shouldRun = audioOutputDesiredRunning;
-            runEpoch = audioOutputRunEpoch;
+            recoveryBackoff.reset();
+            nextRecoveryAllowedAt = {};
+            loggedRecoveryExhausted = false;
         }
+    };
 
-        oboe::Result result = oboe::Result::OK;
-        bool retryableTransition = false;
-        {
-
-            std::lock_guard<std::mutex> operationLock(target->operationMutex);
-
-            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
-            if (audioOutputBundle != target ||
-                !target->ready ||
-                audioOutputShuttingDown ||
-                !audioOutputConfigured ||
-                !audioOutputProducerStarted)
-            {
-                return false;
-            }
-            shouldRun = audioOutputDesiredRunning;
-            runEpoch = audioOutputRunEpoch;
-
-            oboe::StreamState state = target->stream->getState();
-            if (shouldRun)
-            {
-                if (state != oboe::StreamState::Starting &&
-                    state != oboe::StreamState::Started &&
-                    state < oboe::StreamState::Closing)
-                {
-                    retryableTransition =
-                        state == oboe::StreamState::Pausing ||
-                        state == oboe::StreamState::Flushing ||
-                        state == oboe::StreamState::Stopping;
-                    result = target->stream->requestStart();
-                }
-            }
-            else if (state == oboe::StreamState::Starting || state == oboe::StreamState::Started)
-            {
-                retryableTransition = state == oboe::StreamState::Starting;
-                result = target->stream->requestPause();
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
-            if (audioOutputBundle != target || runEpoch != audioOutputRunEpoch)
-                return true;
-        }
-
-        return retryableTransition && result == oboe::Result::ErrorInvalidState;
-    }
+    int reconcileAudioOutputRunStateOnWorker(WorkerReconcileState& workerState);
 
     class AudioOutputRunWorker
     {
@@ -308,19 +336,20 @@ namespace MelonDSAndroid
             std::unique_lock<std::mutex> lock(mutex);
 
             std::uint64_t observedWakeSerial = 0;
-            bool retry = false;
+            int retryDelayMs = -1;
+            WorkerReconcileState workerState;
 
             while (!stopping)
             {
-                if (retry)
+                if (retryDelayMs > 0)
                 {
                     condition.wait_for(
                         lock,
-                        std::chrono::milliseconds(5),
+                        std::chrono::milliseconds(retryDelayMs),
                         [&] { return stopping || wakeSerial != observedWakeSerial; }
                     );
                 }
-                else
+                else if (retryDelayMs < 0)
                 {
                     condition.wait(
                         lock,
@@ -333,7 +362,7 @@ namespace MelonDSAndroid
 
                 observedWakeSerial = wakeSerial;
                 lock.unlock();
-                retry = reconcileAudioOutputRunStateOnce();
+                retryDelayMs = reconcileAudioOutputRunStateOnWorker(workerState);
                 lock.lock();
             }
         }
@@ -353,7 +382,430 @@ namespace MelonDSAndroid
         return worker;
     }
 
-    void createAndPublishAudioOutputBundle(
+    int recoverAudioOutputStreamOnWorker(
+        const std::shared_ptr<AudioOutputBundle>& failedTarget,
+        const char* reason,
+        WorkerReconcileState& workerState
+    )
+    {
+        if (failedTarget && getBundleCallbackCount(failedTarget) > 0)
+            workerState.resetRecovery();
+
+        if (!workerState.recoveryBackoff.canAttempt())
+        {
+            if (!workerState.loggedRecoveryExhausted)
+            {
+                workerState.loggedRecoveryExhausted = true;
+                Log(Warn,
+                    "AudioOutput: recovery backoff exhausted (%d failures, reason=%s) — waiting for next resume or settings update",
+                    workerState.recoveryBackoff.failureCount(),
+                    reason);
+            }
+            return -1;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (workerState.nextRecoveryAllowedAt != std::chrono::steady_clock::time_point{} &&
+            now < workerState.nextRecoveryAllowedAt)
+        {
+            const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                workerState.nextRecoveryAllowedAt - now
+            ).count();
+            return static_cast<int>(remainingMs > 0 ? remainingMs : 1);
+        }
+
+        std::shared_ptr<AudioOutputBundle> retiredBundle;
+        std::uint64_t replacementGeneration = 0;
+        std::uint64_t oldGeneration = 0;
+        int requestedAudioLatency = 1;
+        int requestedVolume = 256;
+        {
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputShuttingDown || !audioOutputConfigured)
+                return -1;
+
+            if (failedTarget != nullptr)
+            {
+                if (audioOutputBundle != failedTarget)
+                    return 0;
+            }
+            else if (audioOutputBundle != nullptr || audioOutputCreationInFlight)
+            {
+                return audioOutputBundle != nullptr ? 0 : -1;
+            }
+
+            oldGeneration = audioOutputBundle ? audioOutputBundle->generation : 0;
+            retiredBundle = std::move(audioOutputBundle);
+            replacementGeneration = ++audioOutputGeneration;
+            audioOutputCreationInFlight = true;
+            ++audioOutputRunEpoch;
+            requestedAudioLatency = audioOutputLatency;
+            requestedVolume = audioOutputVolume;
+        }
+
+        const int nextDelayMs = workerState.recoveryBackoff.recordFailureAndNextDelayMs();
+        workerState.nextRecoveryAllowedAt =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(nextDelayMs);
+
+        Log(Warn,
+            "AudioOutput: recreating stream reason=%s oldGen=%llu newGen=%llu latency=%d volume=%d callbacks=%llu attempt=%d",
+            reason,
+            static_cast<unsigned long long>(oldGeneration),
+            static_cast<unsigned long long>(replacementGeneration),
+            requestedAudioLatency,
+            requestedVolume,
+            static_cast<unsigned long long>(getBundleCallbackCount(retiredBundle)),
+            workerState.recoveryBackoff.failureCount());
+
+        closeAudioOutputBundle(retiredBundle);
+        const BundlePublishResult publishResult = createAndPublishAudioOutputBundle(
+            replacementGeneration,
+            requestedAudioLatency,
+            requestedVolume
+        );
+        {
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputGeneration == replacementGeneration)
+                audioOutputCreationInFlight = false;
+        }
+
+        if (publishResult == BundlePublishResult::Published ||
+            publishResult == BundlePublishResult::Superseded)
+        {
+            return 0;
+        }
+
+        Log(Warn,
+            "AudioOutput: stream recreation failed reason=%s gen=%llu failures=%d nextRetryMs=%d",
+            reason,
+            static_cast<unsigned long long>(replacementGeneration),
+            workerState.recoveryBackoff.failureCount(),
+            workerState.recoveryBackoff.canAttempt() ? nextDelayMs : -1);
+        return workerState.recoveryBackoff.canAttempt() ? nextDelayMs : -1;
+    }
+
+    void retireDeadAudioOutputBundle(
+        const std::shared_ptr<AudioOutputBundle>& deadTarget,
+        const char* reason
+    )
+    {
+        std::shared_ptr<AudioOutputBundle> retiredBundle;
+        std::uint64_t oldGeneration = 0;
+        {
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (!deadTarget || audioOutputBundle != deadTarget)
+                return;
+            oldGeneration = deadTarget->generation;
+            retiredBundle = std::move(audioOutputBundle);
+            ++audioOutputGeneration;
+            ++audioOutputRunEpoch;
+        }
+
+        Log(Warn,
+            "AudioOutput: retiring dead stream reason=%s gen=%llu callbacks=%llu",
+            reason,
+            static_cast<unsigned long long>(oldGeneration),
+            static_cast<unsigned long long>(getBundleCallbackCount(retiredBundle)));
+        closeAudioOutputBundle(retiredBundle);
+    }
+
+    int reconcileAudioOutputRunStateOnWorker(WorkerReconcileState& workerState)
+    {
+        std::shared_ptr<AudioOutputBundle> target;
+        bool shouldRun = false;
+        bool creationInFlight = false;
+        std::uint64_t runEpoch = 0;
+        {
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputIntentEpoch != workerState.lastIntentEpoch)
+            {
+                workerState.lastIntentEpoch = audioOutputIntentEpoch;
+                workerState.consecutiveInvalidStateRetries = 0;
+                workerState.resetRecovery();
+            }
+
+            if (audioOutputShuttingDown ||
+                !audioOutputConfigured ||
+                !audioOutputProducerStarted)
+            {
+                return -1;
+            }
+
+            target = audioOutputBundle;
+            shouldRun = audioOutputDesiredRunning;
+            creationInFlight = audioOutputCreationInFlight;
+            runEpoch = audioOutputRunEpoch;
+        }
+
+        if (!target)
+        {
+            const AudioOutputReconcileAction action = decideAudioOutputReconcileAction(
+                false,
+                false,
+                false,
+                creationInFlight,
+                shouldRun,
+                AudioStreamHealthState::Other
+            );
+            if (action == AudioOutputReconcileAction::RecreateStream)
+                return recoverAudioOutputStreamOnWorker(nullptr, "missing_stream", workerState);
+            return -1;
+        }
+
+        oboe::StreamState oboeState = oboe::StreamState::Unknown;
+        oboe::Result result = oboe::Result::OK;
+        AudioOutputReconcileAction action = AudioOutputReconcileAction::None;
+        bool needsRecovery = false;
+        std::uint64_t targetGeneration = target->generation;
+        {
+            std::lock_guard<std::mutex> operationLock(target->operationMutex);
+
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputShuttingDown ||
+                !audioOutputConfigured ||
+                !audioOutputProducerStarted)
+            {
+                return -1;
+            }
+            if (audioOutputBundle != target)
+                return 0;
+            if (!target->ready)
+                return -1;
+
+            shouldRun = audioOutputDesiredRunning;
+            runEpoch = audioOutputRunEpoch;
+            needsRecovery = target->needsRecovery;
+            oboeState = target->stream->getState();
+            const AudioStreamHealthState healthState = toAudioStreamHealthState(oboeState);
+            action = decideAudioOutputReconcileAction(
+                true,
+                true,
+                needsRecovery,
+                audioOutputCreationInFlight,
+                shouldRun,
+                healthState
+            );
+
+            if (action == AudioOutputReconcileAction::RequestStart)
+            {
+                result = target->stream->requestStart();
+            }
+            else if (action == AudioOutputReconcileAction::RequestPause)
+            {
+                result = target->stream->requestPause();
+            }
+        }
+
+        if (action == AudioOutputReconcileAction::None)
+        {
+            if (shouldRun &&
+                (oboeState == oboe::StreamState::Starting || oboeState == oboe::StreamState::Started))
+            {
+                workerState.consecutiveInvalidStateRetries = 0;
+                if (getBundleCallbackCount(target) > 0)
+                {
+                    workerState.resetRecovery();
+                }
+            }
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputBundle != target || runEpoch != audioOutputRunEpoch)
+                return 0;
+            return -1;
+        }
+
+        if (action == AudioOutputReconcileAction::RecreateStream)
+        {
+            workerState.consecutiveInvalidStateRetries = 0;
+            Log(Warn,
+                "AudioOutput: stream unhealthy on reconcile gen=%llu state=%s needsRecovery=%d callbacks=%llu",
+                static_cast<unsigned long long>(targetGeneration),
+                oboe::convertToText(oboeState),
+                needsRecovery ? 1 : 0,
+                static_cast<unsigned long long>(getBundleCallbackCount(target)));
+            return recoverAudioOutputStreamOnWorker(
+                target,
+                needsRecovery ? "flagged_recovery" : "unhealthy_state",
+                workerState
+            );
+        }
+
+        const AudioStreamControlOp op = action == AudioOutputReconcileAction::RequestStart
+            ? AudioStreamControlOp::RequestStart
+            : AudioStreamControlOp::RequestPause;
+        const AudioStreamControlOutcome outcome = classifyAudioStreamControlResult(
+            op,
+            toAudioStreamControlResult(result),
+            workerState.consecutiveInvalidStateRetries
+        );
+
+        switch (outcome)
+        {
+            case AudioStreamControlOutcome::Done:
+            {
+                workerState.consecutiveInvalidStateRetries = 0;
+                if (op == AudioStreamControlOp::RequestStart && getBundleCallbackCount(target) > 0)
+                {
+                    workerState.resetRecovery();
+                }
+                std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+                if (audioOutputBundle != target || runEpoch != audioOutputRunEpoch)
+                    return 0;
+                return -1;
+            }
+            case AudioStreamControlOutcome::RetrySoon:
+            {
+                ++workerState.consecutiveInvalidStateRetries;
+                if (workerState.consecutiveInvalidStateRetries == 1)
+                {
+                    Log(Warn,
+                        "AudioOutput: %s returned ErrorInvalidState on gen=%llu state=%s — retrying",
+                        op == AudioStreamControlOp::RequestStart ? "requestStart" : "requestPause",
+                        static_cast<unsigned long long>(targetGeneration),
+                        oboe::convertToText(oboeState));
+                }
+                return kAudioOutputInvalidStateRetryDelayMs;
+            }
+            case AudioStreamControlOutcome::RecreateStream:
+            {
+                workerState.consecutiveInvalidStateRetries = 0;
+                Log(Warn,
+                    "AudioOutput: requestStart failed gen=%llu state=%s result=%s (%d) callbacks=%llu — recovering",
+                    static_cast<unsigned long long>(targetGeneration),
+                    oboe::convertToText(oboeState),
+                    oboe::convertToText(result),
+                    static_cast<int>(result),
+                    static_cast<unsigned long long>(getBundleCallbackCount(target)));
+                return recoverAudioOutputStreamOnWorker(target, "request_start_failed", workerState);
+            }
+            case AudioStreamControlOutcome::RetireDeadStream:
+            {
+                workerState.consecutiveInvalidStateRetries = 0;
+                retireDeadAudioOutputBundle(target, "request_pause_dead_stream");
+                return -1;
+            }
+            case AudioStreamControlOutcome::GiveUp:
+            {
+                workerState.consecutiveInvalidStateRetries = 0;
+                Log(Warn,
+                    "AudioOutput: %s failed gen=%llu state=%s result=%s (%d) callbacks=%llu",
+                    op == AudioStreamControlOp::RequestStart ? "requestStart" : "requestPause",
+                    static_cast<unsigned long long>(targetGeneration),
+                    oboe::convertToText(oboeState),
+                    oboe::convertToText(result),
+                    static_cast<int>(result),
+                    static_cast<unsigned long long>(getBundleCallbackCount(target)));
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    bool reconcileAudioOutputRunStateOnce()
+    {
+        std::shared_ptr<AudioOutputBundle> target;
+        bool shouldRun = false;
+        bool creationInFlight = false;
+        std::uint64_t runEpoch = 0;
+        {
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputShuttingDown ||
+                !audioOutputConfigured ||
+                !audioOutputProducerStarted)
+            {
+                return false;
+            }
+            target = audioOutputBundle;
+            shouldRun = audioOutputDesiredRunning;
+            creationInFlight = audioOutputCreationInFlight;
+            runEpoch = audioOutputRunEpoch;
+        }
+
+        if (!target)
+        {
+            if (shouldRun && !creationInFlight)
+            {
+                getAudioOutputRunWorker().notify();
+                return true;
+            }
+            return false;
+        }
+
+        bool needsWorker = false;
+        {
+            std::lock_guard<std::mutex> operationLock(target->operationMutex);
+
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputBundle != target ||
+                !target->ready ||
+                audioOutputShuttingDown ||
+                !audioOutputConfigured ||
+                !audioOutputProducerStarted)
+            {
+                return false;
+            }
+            shouldRun = audioOutputDesiredRunning;
+            runEpoch = audioOutputRunEpoch;
+
+            const oboe::StreamState oboeState = target->stream->getState();
+            const AudioOutputReconcileAction action = decideAudioOutputReconcileAction(
+                true,
+                true,
+                target->needsRecovery,
+                audioOutputCreationInFlight,
+                shouldRun,
+                toAudioStreamHealthState(oboeState)
+            );
+
+            if (action == AudioOutputReconcileAction::RecreateStream)
+            {
+                needsWorker = true;
+            }
+            else if (action == AudioOutputReconcileAction::RequestStart)
+            {
+                const oboe::Result result = target->stream->requestStart();
+                if (result != oboe::Result::OK)
+                {
+                    Log(Warn,
+                        "AudioOutput: fast-path requestStart failed gen=%llu state=%s result=%s (%d) callbacks=%llu",
+                        static_cast<unsigned long long>(target->generation),
+                        oboe::convertToText(oboeState),
+                        oboe::convertToText(result),
+                        static_cast<int>(result),
+                        static_cast<unsigned long long>(getBundleCallbackCount(target)));
+                    if (classifyAudioStreamControlResult(
+                            AudioStreamControlOp::RequestStart,
+                            toAudioStreamControlResult(result),
+                            0) == AudioStreamControlOutcome::RecreateStream)
+                    {
+                        target->needsRecovery = true;
+                    }
+                    needsWorker = true;
+                }
+            }
+            else if (action == AudioOutputReconcileAction::RequestPause)
+            {
+                const oboe::Result result = target->stream->requestPause();
+                if (result != oboe::Result::OK)
+                {
+                    needsWorker = true;
+                }
+            }
+        }
+
+        if (!needsWorker)
+        {
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputBundle != target || runEpoch != audioOutputRunEpoch)
+                needsWorker = true;
+        }
+
+        if (needsWorker)
+            getAudioOutputRunWorker().notify();
+
+        return needsWorker;
+    }
+
+    BundlePublishResult createAndPublishAudioOutputBundle(
         std::uint64_t generation,
         int requestedAudioLatency,
         int requestedVolume
@@ -367,7 +819,7 @@ namespace MelonDSAndroid
             currentInstance
         );
         if (!candidate)
-            return;
+            return BundlePublishResult::BuildFailed;
 
         bool accepted = false;
         {
@@ -384,7 +836,7 @@ namespace MelonDSAndroid
         if (!accepted)
         {
             closeAudioOutputBundle(candidate);
-            return;
+            return BundlePublishResult::Superseded;
         }
 
         {
@@ -397,7 +849,7 @@ namespace MelonDSAndroid
                     !audioOutputConfigured ||
                     audioOutputGeneration != generation)
                 {
-                    return;
+                    return BundlePublishResult::Superseded;
                 }
             }
 
@@ -411,13 +863,15 @@ namespace MelonDSAndroid
                     !audioOutputConfigured ||
                     audioOutputGeneration != generation)
                 {
-                    return;
+                    return BundlePublishResult::Superseded;
                 }
                 candidate->ready = true;
+                audioOutputCreationInFlight = false;
             }
         }
 
         getAudioOutputRunWorker().notify();
+        return BundlePublishResult::Published;
     }
 
     void setupAudioOutputStream(int requestedAudioLatency, int requestedVolume)
@@ -430,19 +884,29 @@ namespace MelonDSAndroid
                 return;
 
             audioOutputConfigured = true;
+            audioOutputCreationInFlight = true;
             audioOutputLatency = requestedAudioLatency;
             audioOutputVolume = requestedVolume;
             generation = ++audioOutputGeneration;
+            ++audioOutputRunEpoch;
+            ++audioOutputIntentEpoch;
             previousBundle = std::move(audioOutputBundle);
         }
 
         getAudioOutputRunWorker().notify();
         closeAudioOutputBundle(previousBundle);
-        createAndPublishAudioOutputBundle(
+        const BundlePublishResult publishResult = createAndPublishAudioOutputBundle(
             generation,
             requestedAudioLatency,
             requestedVolume
         );
+        {
+            std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+            if (audioOutputGeneration == generation)
+                audioOutputCreationInFlight = false;
+        }
+        if (publishResult == BundlePublishResult::BuildFailed)
+            getAudioOutputRunWorker().notify();
     }
 
     void disableAudioOutputStream()
@@ -451,7 +915,10 @@ namespace MelonDSAndroid
         {
             std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
             audioOutputConfigured = false;
+            audioOutputCreationInFlight = false;
             ++audioOutputGeneration;
+            ++audioOutputRunEpoch;
+            ++audioOutputIntentEpoch;
             previousBundle = std::move(audioOutputBundle);
         }
 
@@ -459,12 +926,14 @@ namespace MelonDSAndroid
         closeAudioOutputBundle(previousBundle);
     }
 
-    void resetAudioOutputStream(oboe::AudioStream* failedStream, std::uint64_t failedGeneration)
+    void onAudioOutputStreamError(
+        oboe::AudioStream* failedStream,
+        std::uint64_t failedGeneration,
+        oboe::Result result
+    )
     {
         std::shared_ptr<AudioOutputBundle> failedBundle;
-        std::uint64_t replacementGeneration;
-        int requestedAudioLatency;
-        int requestedVolume;
+        std::uint64_t callbacks = 0;
         {
             std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
             if (audioOutputShuttingDown ||
@@ -476,17 +945,25 @@ namespace MelonDSAndroid
                 return;
             }
 
+            callbacks = getBundleCallbackCount(audioOutputBundle);
             failedBundle = std::move(audioOutputBundle);
-            replacementGeneration = ++audioOutputGeneration;
-            requestedAudioLatency = audioOutputLatency;
-            requestedVolume = audioOutputVolume;
+            ++audioOutputGeneration;
+            ++audioOutputRunEpoch;
+            if (callbacks > 0)
+            {
+                // The stream had been running normally before this error, so allow immediate recovery.
+                ++audioOutputIntentEpoch;
+            }
         }
 
-        createAndPublishAudioOutputBundle(
-            replacementGeneration,
-            requestedAudioLatency,
-            requestedVolume
-        );
+        Log(Warn,
+            "AudioOutput: onErrorAfterClose gen=%llu result=%s (%d) callbacks=%llu — retired stream",
+            static_cast<unsigned long long>(failedGeneration),
+            oboe::convertToText(result),
+            static_cast<int>(result),
+            static_cast<unsigned long long>(callbacks));
+
+        getAudioOutputRunWorker().notify();
     }
 
     void beginAudioOutputLifecycle()
@@ -498,7 +975,9 @@ namespace MelonDSAndroid
             audioOutputConfigured = false;
             audioOutputDesiredRunning = false;
             audioOutputProducerStarted = false;
+            audioOutputCreationInFlight = false;
             ++audioOutputRunEpoch;
+            ++audioOutputIntentEpoch;
             ++audioOutputGeneration;
             previousBundle = std::move(audioOutputBundle);
         }
@@ -516,7 +995,9 @@ namespace MelonDSAndroid
             audioOutputConfigured = false;
             audioOutputDesiredRunning = false;
             audioOutputProducerStarted = false;
+            audioOutputCreationInFlight = false;
             ++audioOutputRunEpoch;
+            ++audioOutputIntentEpoch;
             ++audioOutputGeneration;
             previousBundle = std::move(audioOutputBundle);
         }
@@ -691,22 +1172,55 @@ namespace MelonDSAndroid
     void updateAudioSettings(AudioSettings audioSettings)
     {
         std::lock_guard<std::mutex> settingsLock(audioSettingsUpdateMutex);
-        bool hasCurrentStream;
+        std::shared_ptr<AudioOutputBundle> currentBundle;
+        bool bundleNeedsRecovery = false;
         int previousAudioLatency;
         int previousVolume;
         {
             std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
-            hasCurrentStream = audioOutputBundle != nullptr;
+            currentBundle = audioOutputBundle;
+            bundleNeedsRecovery = currentBundle != nullptr && currentBundle->needsRecovery;
             previousAudioLatency = audioOutputLatency;
             previousVolume = audioOutputVolume;
         }
 
+        const oboe::StreamState currentOboeState = (currentBundle && currentBundle->stream)
+            ? currentBundle->stream->getState()
+            : oboe::StreamState::Unknown;
+        const AudioStreamHealthState currentHealthState = (currentBundle && currentBundle->stream)
+            ? toAudioStreamHealthState(currentOboeState)
+            : AudioStreamHealthState::Other;
+
         if (audioSettings.soundEnabled && audioSettings.volume > 0) {
-            if (!hasCurrentStream) {
+            const bool shouldRecreate = shouldRecreateAudioStreamOnSettingsUpdate(
+                currentBundle != nullptr,
+                bundleNeedsRecovery,
+                currentHealthState,
+                previousAudioLatency,
+                audioSettings.audioLatency,
+                previousVolume,
+                audioSettings.volume
+            );
+            if (shouldRecreate) {
+                if (currentBundle && (bundleNeedsRecovery || !isAudioStreamAlive(currentHealthState))) {
+                    Log(Warn,
+                        "AudioOutput: recreating unhealthy stream on settings update gen=%llu state=%s needsRecovery=%d callbacks=%llu",
+                        static_cast<unsigned long long>(currentBundle->generation),
+                        oboe::convertToText(currentOboeState),
+                        bundleNeedsRecovery ? 1 : 0,
+                        static_cast<unsigned long long>(getBundleCallbackCount(currentBundle)));
+                }
                 setupAudioOutputStream(audioSettings.audioLatency, audioSettings.volume);
-            } else if (previousAudioLatency != audioSettings.audioLatency || previousVolume != audioSettings.volume) {
-                // Recreate audio stream with new settings
-                setupAudioOutputStream(audioSettings.audioLatency, audioSettings.volume);
+            } else {
+                {
+                    std::lock_guard<std::mutex> stateLock(audioOutputStateMutex);
+                    if (!audioOutputShuttingDown) {
+                        audioOutputConfigured = true;
+                        ++audioOutputRunEpoch;
+                        ++audioOutputIntentEpoch;
+                    }
+                }
+                getAudioOutputRunWorker().notify();
             }
         } else {
 
@@ -762,6 +1276,7 @@ namespace MelonDSAndroid
             {
                 audioOutputDesiredRunning = running;
                 ++audioOutputRunEpoch;
+                ++audioOutputIntentEpoch;
             }
         }
         getAudioOutputRunWorker().notify();
@@ -776,6 +1291,7 @@ namespace MelonDSAndroid
 
                 audioOutputProducerStarted = true;
                 ++audioOutputRunEpoch;
+                ++audioOutputIntentEpoch;
             }
         }
         getAudioOutputRunWorker().notify();

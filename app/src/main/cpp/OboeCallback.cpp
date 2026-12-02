@@ -9,7 +9,7 @@ using namespace melonDS;
 
 OboeCallback::OboeCallback(
     int volume,
-    void (*onErrorCallback)(oboe::AudioStream*, std::uint64_t),
+    void (*onErrorCallback)(oboe::AudioStream*, std::uint64_t, oboe::Result),
     std::uint64_t streamGeneration,
     std::shared_ptr<MelonDSAndroid::AudioOutputCapture> capture
 ) : _volume(volume),
@@ -20,6 +20,7 @@ OboeCallback::OboeCallback(
 
 oboe::DataCallbackResult
 OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t numFrames) {
+    callbackCount.fetch_add(1, std::memory_order_relaxed);
     const bool captureRequested =
         audioOutputCapture && audioOutputCapture->tryBeginCallback(streamGeneration);
     const auto callbackStartNs = captureRequested
@@ -94,7 +95,9 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
 
 void OboeCallback::onErrorAfterClose(oboe::AudioStream* stream, oboe::Result result)
 {
-    if (result == oboe::Result::ErrorDisconnected && onErrorCallback != nullptr) {
-        onErrorCallback(stream, streamGeneration);
+    // Oboe stops and closes the stream before invoking onErrorAfterClose regardless of
+    // error code, so always notify the lifecycle owner to retire/recover the dead stream.
+    if (onErrorCallback != nullptr) {
+        onErrorCallback(stream, streamGeneration, result);
     }
 }
